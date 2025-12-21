@@ -1,0 +1,43 @@
+{
+    "generated_at": "2025-12-21T00:00:00.000Z",
+    "git_commit": "6dbf77829817e883e75695e2b2d366e6c257d47e",
+    "git_branch": "main",
+    "generator_version": "1.0.0",
+    "repository_info": {
+        "primary_language": "Go",
+        "frameworks": [
+            "Gin",
+            "Connect RPC",
+            "Firecracker",
+            "Terraform",
+            "Nomad"
+        ],
+        "is_library": false,
+        "has_api": true
+    },
+    "repository_dependencies": [
+        "github.com/gin-gonic/gin",
+        "github.com/firecracker-microvm/firecracker-go-sdk",
+        "connectrpc.com/connect",
+        "go.opentelemetry.io/otel",
+        "github.com/sqlc-dev/sqlc",
+        "github.com/hashicorp/consul",
+        "github.com/hashicorp/nomad",
+        "github.com/redis/go-redis",
+        "github.com/ClickHouse/clickhouse-go"
+    ],
+    "generated_files": [
+        "doc/kb/仓库概览.md",
+        "doc/kb/仓库架构.md",
+        "doc/kb/仓库依赖.md",
+        "doc/kb/外部接入指南.md",
+        "doc/kb/业务知识库/核心业务领域.md",
+        "doc/kb/业务知识库/业务流程索引.md",
+        "doc/kb/业务知识库/业务流程详解.md",
+        "doc/kb/技术知识库/API索引.md",
+        "doc/kb/技术知识库/代码编写指南.md",
+        "doc/kb/技术知识库/数据结构.md",
+        "doc/kb/技术知识库/排障指南.md",
+        "doc/kb/测试知识库/单元测试.md"
+    ]
+}
