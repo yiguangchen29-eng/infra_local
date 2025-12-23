@@ -1,19 +1,26 @@
 {
     "generated_at": "2025-12-21T00:00:00.000Z",
+    "updated_at": "2025-12-21T00:00:00.000Z",
     "git_commit": "6dbf77829817e883e75695e2b2d366e6c257d47e",
     "git_branch": "main",
-    "generator_version": "1.0.0",
+    "generator_version": "1.1.0",
     "repository_info": {
         "primary_language": "Go",
         "frameworks": [
             "Gin",
             "Connect RPC",
             "Firecracker",
+            "QEMU",
             "Terraform",
             "Nomad"
         ],
         "is_library": false,
-        "has_api": true
+        "has_api": true,
+        "supported_platforms": {
+            "linux": "Firecracker (native)",
+            "windows": "QEMU via WSL2",
+            "macos": "QEMU via Docker"
+        }
     },
     "repository_dependencies": [
         "github.com/gin-gonic/gin",

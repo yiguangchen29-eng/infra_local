@@ -26,6 +26,9 @@ type BuilderConfig struct {
 	SnapshotCacheDir string `env:"SNAPSHOT_CACHE_DIR,expand" envDefault:"/mnt/snapshot-cache"`
 	TemplateCacheDir string `env:"TEMPLATE_CACHE_DIR,expand" envDefault:"${ORCHESTRATOR_BASE_PATH}/template"`
 
+	// VMProvider specifies the VM backend: "firecracker" (default, Linux only) or "qemu" (cross-platform)
+	VMProvider string `env:"E2B_VM_PROVIDER" envDefault:"firecracker"`
+
 	NetworkConfig network.Config
 }
 

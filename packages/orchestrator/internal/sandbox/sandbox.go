@@ -116,7 +116,12 @@ type Sandbox struct {
 	files   *storage.SandboxFiles
 	cleanup *Cleanup
 
+	// process is the Firecracker process (deprecated, use vmProcess for new code)
 	process *fc.Process
+
+	// vmProcess is the unified VM process interface (supports both Firecracker and QEMU)
+	// When vmProcess is set, it takes precedence over process
+	vmProcess VMProcess
 
 	Template template.Template
 
@@ -256,7 +261,8 @@ func (f *Factory) CreateSandbox(
 		return nil, fmt.Errorf("failed to get network slot: %w", ips.err)
 	}
 
-	fcHandle, err := fc.NewProcess(
+	// Create VM process using the unified factory (supports both Firecracker and QEMU)
+	vmProcess, err := createVMProcess(
 		ctx,
 		execCtx,
 		f.config,
@@ -267,12 +273,12 @@ func (f *Factory) CreateSandbox(
 		fc.ConstantRootfsPaths,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("failed to init FC: %w", err)
+		return nil, fmt.Errorf("failed to init VM: %w", err)
 	}
 
-	telemetry.ReportEvent(ctx, "created fc client")
+	telemetry.ReportEvent(ctx, "created vm client")
 
-	err = fcHandle.Create(
+	err = vmProcess.Create(
 		ctx,
 		sbxlogger.SandboxMetadata{
 			SandboxID:  runtime.SandboxID,
@@ -285,9 +291,9 @@ func (f *Factory) CreateSandbox(
 		processOptions,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create FC: %w", err)
+		return nil, fmt.Errorf("failed to create VM: %w", err)
 	}
-	telemetry.ReportEvent(ctx, "created fc process")
+	telemetry.ReportEvent(ctx, "created vm process")
 
 	resources := &Resources{
 		Slot:   ips.slot,
@@ -314,7 +320,7 @@ func (f *Factory) CreateSandbox(
 		Template: template,
 		config:   f.config,
 		files:    sandboxFiles,
-		process:  fcHandle,
+		vmProcess: vmProcess,
 
 		cleanup: cleanup,
 
@@ -335,10 +341,10 @@ func (f *Factory) CreateSandbox(
 		defer span.End()
 
 		// If the process exists, stop the sandbox properly
-		fcErr := fcHandle.Exit.Wait()
+		vmErr := vmProcess.GetExit().Wait()
 		err := sbx.Stop(ctx)
 
-		exit.SetError(errors.Join(err, fcErr))
+		exit.SetError(errors.Join(err, vmErr))
 	}()
 
 	return sbx, nil
@@ -473,29 +479,32 @@ func (f *Factory) ResumeSandbox(
 
 	telemetry.ReportEvent(ctx, "got metadata")
 
-	fcHandle, fcErr := fc.NewProcess(
+	fcVersions := fc.FirecrackerVersions{
+		KernelVersion:      sandboxFiles.KernelVersion,
+		FirecrackerVersion: sandboxFiles.FirecrackerVersion,
+	}
+	fcRootfsPaths := fc.RootfsPaths{
+		TemplateVersion: meta.Version,
+		TemplateID:      config.BaseTemplateID,
+		BuildID:         readonlyRootfs.Header().Metadata.BaseBuildId.String(),
+	}
+
+	// Create VM process using the unified factory (supports both Firecracker and QEMU)
+	vmProcess, vmErr := createVMProcess(
 		ctx,
 		execCtx,
 		f.config,
 		ips.slot,
 		sandboxFiles,
-		// The versions need to base exactly the same as the paused sandbox template because of the FC compatibility.
-		fc.FirecrackerVersions{
-			KernelVersion:      sandboxFiles.KernelVersion,
-			FirecrackerVersion: sandboxFiles.FirecrackerVersion,
-		},
+		fcVersions,
 		rootfsPath,
-		fc.RootfsPaths{
-			TemplateVersion: meta.Version,
-			TemplateID:      config.BaseTemplateID,
-			BuildID:         readonlyRootfs.Header().Metadata.BaseBuildId.String(),
-		},
+		fcRootfsPaths,
 	)
-	if fcErr != nil {
-		return nil, fmt.Errorf("failed to create FC: %w", fcErr)
+	if vmErr != nil {
+		return nil, fmt.Errorf("failed to create VM: %w", vmErr)
 	}
 
-	telemetry.ReportEvent(ctx, "created FC process")
+	telemetry.ReportEvent(ctx, "created VM process")
 
 	// todo: check if kernel, firecracker, and envd versions exist
 	snapfile, err := t.Snapfile()
@@ -505,7 +514,7 @@ func (f *Factory) ResumeSandbox(
 
 	telemetry.ReportEvent(ctx, "got snapfile")
 
-	fcStartErr := fcHandle.Resume(
+	vmStartErr := vmProcess.Resume(
 		uffdStartCtx,
 		sbxlogger.SandboxMetadata{
 			SandboxID:  runtime.SandboxID,
@@ -517,11 +526,11 @@ func (f *Factory) ResumeSandbox(
 		fcUffd.Ready(),
 		ips.slot,
 	)
-	if fcStartErr != nil {
-		return nil, fmt.Errorf("failed to start FC: %w", fcStartErr)
+	if vmStartErr != nil {
+		return nil, fmt.Errorf("failed to start VM: %w", vmStartErr)
 	}
 
-	telemetry.ReportEvent(ctx, "initialized FC")
+	telemetry.ReportEvent(ctx, "initialized VM")
 
 	resources := &Resources{
 		Slot:   ips.slot,
@@ -545,10 +554,10 @@ func (f *Factory) ResumeSandbox(
 		Resources: resources,
 		Metadata:  metadata,
 
-		Template: t,
-		config:   f.config,
-		files:    sandboxFiles,
-		process:  fcHandle,
+		Template:  t,
+		config:    f.config,
+		files:     sandboxFiles,
+		vmProcess: vmProcess,
 
 		cleanup: cleanup,
 
@@ -588,17 +597,17 @@ func (f *Factory) ResumeSandbox(
 		ctx, span := tracer.Start(execCtx, "sandbox-exit-wait")
 		defer span.End()
 
-		// Wait for either uffd or fc process to exit
+		// Wait for either uffd or VM process to exit
 		select {
 		case <-fcUffd.Exit().Done():
-		case <-fcHandle.Exit.Done():
+		case <-vmProcess.GetExit().Done():
 		}
 
 		err := sbx.Stop(ctx)
 
 		uffdWaitErr := fcUffd.Exit().Wait()
-		fcErr := fcHandle.Exit.Wait()
-		exit.SetError(errors.Join(err, fcErr, uffdWaitErr))
+		vmErr := vmProcess.GetExit().Wait()
+		exit.SetError(errors.Join(err, vmErr, uffdWaitErr))
 	}()
 
 	return sbx, nil
@@ -648,14 +657,21 @@ func (s *Sandbox) doStop(ctx context.Context) error {
 	// Stop the health checks before stopping the sandbox
 	s.Checks.Stop()
 
-	fcStopErr := s.process.Stop(ctx)
-	if fcStopErr != nil {
-		errs = append(errs, fmt.Errorf("failed to stop FC: %w", fcStopErr))
+	// Use vmProcess if available, otherwise fall back to fc.Process
+	if s.vmProcess != nil {
+		stopErr := s.vmProcess.Stop(ctx)
+		if stopErr != nil {
+			errs = append(errs, fmt.Errorf("failed to stop VM: %w", stopErr))
+		}
+		<-s.vmProcess.GetExit().Done()
+	} else {
+		fcStopErr := s.process.Stop(ctx)
+		if fcStopErr != nil {
+			errs = append(errs, fmt.Errorf("failed to stop FC: %w", fcStopErr))
+		}
+		// The process exited, we can continue with the rest of the cleanup.
+		<-s.process.Exit.Done()
 	}
-
-	// The process exited, we can continue with the rest of the cleanup.
-	// We could use select with ctx.Done() to wait for cancellation, but if the process is not exited the whole cleanup will be in a bad state and will result in unexpected behavior.
-	<-s.process.Exit.Done()
 
 	uffdStopErr := s.Resources.memory.Stop()
 	if uffdStopErr != nil {
@@ -666,7 +682,18 @@ func (s *Sandbox) doStop(ctx context.Context) error {
 }
 
 func (s *Sandbox) FirecrackerVersions() fc.FirecrackerVersions {
+	if s.vmProcess != nil {
+		return s.vmProcess.GetVersions()
+	}
 	return s.process.Versions
+}
+
+// getProcessExit returns the exit handler for the VM process
+func (s *Sandbox) getProcessExit() *utils.ErrorOnce {
+	if s.vmProcess != nil {
+		return s.vmProcess.GetExit()
+	}
+	return s.process.Exit
 }
 
 func (s *Sandbox) Shutdown(ctx context.Context) error {
@@ -676,8 +703,15 @@ func (s *Sandbox) Shutdown(ctx context.Context) error {
 	// Stop the health check before pausing the VM
 	s.Checks.Stop()
 
-	if err := s.process.Pause(ctx); err != nil {
-		return fmt.Errorf("failed to pause VM: %w", err)
+	// Pause VM using the appropriate interface
+	if s.vmProcess != nil {
+		if err := s.vmProcess.Pause(ctx); err != nil {
+			return fmt.Errorf("failed to pause VM: %w", err)
+		}
+	} else {
+		if err := s.process.Pause(ctx); err != nil {
+			return fmt.Errorf("failed to pause VM: %w", err)
+		}
 	}
 
 	if _, err := s.memory.Disable(ctx); err != nil {
@@ -706,11 +740,20 @@ func (s *Sandbox) Shutdown(ctx context.Context) error {
 	}
 	defer memfile.Close()
 
-	err = s.process.CreateSnapshot(
-		ctx,
-		snapfile.Path(),
-		memfile.Path(),
-	)
+	// Create snapshot using the appropriate interface
+	if s.vmProcess != nil {
+		err = s.vmProcess.CreateSnapshot(
+			ctx,
+			snapfile.Path(),
+			memfile.Path(),
+		)
+	} else {
+		err = s.process.CreateSnapshot(
+			ctx,
+			snapfile.Path(),
+			memfile.Path(),
+		)
+	}
 	if err != nil {
 		return fmt.Errorf("error creating snapshot: %w", err)
 	}
@@ -760,8 +803,15 @@ func (s *Sandbox) Pause(
 	// Stop the health check before pausing the VM
 	s.Checks.Stop()
 
-	if err := s.process.Pause(ctx); err != nil {
-		return nil, fmt.Errorf("failed to pause VM: %w", err)
+	// Pause VM using the appropriate interface
+	if s.vmProcess != nil {
+		if err := s.vmProcess.Pause(ctx); err != nil {
+			return nil, fmt.Errorf("failed to pause VM: %w", err)
+		}
+	} else {
+		if err := s.process.Pause(ctx); err != nil {
+			return nil, fmt.Errorf("failed to pause VM: %w", err)
+		}
 	}
 
 	// This disables the uffd and returns the dirty pages.
@@ -790,11 +840,20 @@ func (s *Sandbox) Pause(
 	// Close the file even if an error occurs
 	defer memfile.Close()
 
-	err = s.process.CreateSnapshot(
-		ctx,
-		snapfile.Path(),
-		memfile.Path(),
-	)
+	// Create snapshot using the appropriate interface
+	if s.vmProcess != nil {
+		err = s.vmProcess.CreateSnapshot(
+			ctx,
+			snapfile.Path(),
+			memfile.Path(),
+		)
+	} else {
+		err = s.process.CreateSnapshot(
+			ctx,
+			snapfile.Path(),
+			memfile.Path(),
+		)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("error creating snapshot: %w", err)
 	}
@@ -1075,10 +1134,10 @@ func (s *Sandbox) WaitForEnvd(
 			cancel(fmt.Errorf("syncing took too long"))
 		case <-ctx.Done():
 			return
-		case <-s.process.Exit.Done():
-			err := s.process.Exit.Error()
+		case <-s.getProcessExit().Done():
+			err := s.getProcessExit().Error()
 
-			cancel(fmt.Errorf("fc process exited prematurely: %w", err))
+			cancel(fmt.Errorf("vm process exited prematurely: %w", err))
 		}
 	}()
 
